@@ -30,3 +30,56 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --locked
+
+  # Builds the app as version 0.0.1, lets it update itself to the latest release, and checks the
+  # executable on disk is now exactly the published one.
+  self-update:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: oth-installer-linux-x64.tar.gz
+            exe: oth-installer
+          - os: windows-latest
+            asset: oth-installer-windows-x64.exe
+            exe: oth-installer.exe
+          - os: macos-latest
+            asset: oth-installer-macos-universal.tar.gz
+            exe: oth-installer
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build as version 0.0.1
+        shell: bash
+        run: |
+          sed -i.bak 's/^version = ".*"/version = "0.0.1"/' Cargo.toml
+          cargo build --release
+          mkdir -p "$RUNNER_TEMP/app"
+          cp "target/release/${{ matrix.exe }}" "$RUNNER_TEMP/app/"
+      - name: Expected binary from the latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/expected" && cd "$RUNNER_TEMP/expected"
+          gh release download -R "$GITHUB_REPOSITORY" --pattern "${{ matrix.asset }}"
+          case "${{ matrix.asset }}" in
+            *.tar.gz) tar xzf "${{ matrix.asset }}" ;;
+            *) cp "${{ matrix.asset }}" "${{ matrix.exe }}" ;;
+          esac
+      - name: Self-update
+        shell: bash
+        run: |
+          app="$RUNNER_TEMP/app/${{ matrix.exe }}"
+          before=$(shasum -a 256 "$app" | cut -d' ' -f1)
+          "$app" --self-update && code=0 || code=$?
+          echo "exit code $code"
+          test "$code" = 0
+          after=$(shasum -a 256 "$app" | cut -d' ' -f1)
+          want=$(shasum -a 256 "$RUNNER_TEMP/expected/${{ matrix.exe }}" | cut -d' ' -f1)
+          echo "before $before"; echo "after  $after"; echo "want   $want"
+          test "$after" = "$want"
+          ls -la "$RUNNER_TEMP/app"

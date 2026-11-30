@@ -244,10 +244,105 @@ pub fn install_melonloader(game: &Path, zip_bytes: &[u8]) -> Result<(), String> 
     Ok(())
 }
 
+/// Unpacks Microsoft's .NET runtime `.tar.gz` into `<game>/<dir>`, replacing an older copy.
+/// Extracts to a temporary folder first, so a failed or rejected archive changes nothing.
+pub fn install_dotnet(game: &Path, dir: &str, tgz: &[u8]) -> Result<(), String> {
+    let target = game.join(dir);
+    let tmp = game.join(format!("{dir}.oth-installer-tmp"));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("Can't create {}: {e}", tmp.display()))?;
+    let result = (|| {
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(tgz)));
+        for entry in archive
+            .entries()
+            .map_err(|e| format!(".NET archive: {e}"))?
+        {
+            let mut entry = entry.map_err(|e| format!(".NET archive: {e}"))?;
+            let kind = entry.header().entry_type();
+            if !(kind.is_file() || kind.is_dir()) {
+                return Err(format!(".NET archive has an unexpected {kind:?} entry"));
+            }
+            let path = entry.path().map_err(|e| e.to_string())?.into_owned();
+            safe_relative(&path.to_string_lossy(), None).or_else(|e| {
+                if path == Path::new("./") {
+                    Ok(PathBuf::new())
+                } else {
+                    Err(e)
+                }
+            })?;
+            if !entry
+                .unpack_in(&tmp)
+                .map_err(|e| format!(".NET archive: {e}"))?
+            {
+                return Err(format!("unsafe path in .NET archive: {}", path.display()));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    let _ = fs::remove_dir_all(&target);
+    fs::rename(&tmp, &target).map_err(|e| format!("Can't move .NET into place: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    fn tgz_of(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut b = tar::Builder::new(gz);
+        for (name, data, mode) in entries {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(*mode);
+            h.set_entry_type(tar::EntryType::Regular);
+            // Write the raw name so traversal entries can be built for the test.
+            let bytes = name.as_bytes();
+            h.as_old_mut().name[..bytes.len()].copy_from_slice(bytes);
+            h.set_cksum();
+            b.append(&h, *data).unwrap();
+        }
+        b.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn dotnet_unpacks_and_replaces() {
+        let t = tempfile::tempdir().unwrap();
+        let g = t.path();
+        fs::create_dir_all(g.join("dotnet6/old")).unwrap();
+        let tgz = tgz_of(&[
+            ("./dotnet", b"elf", 0o755),
+            ("./host/fxr/6.0.36/libhostfxr.so", b"so", 0o644),
+        ]);
+        install_dotnet(g, "dotnet6", &tgz).unwrap();
+        assert!(g.join("dotnet6/host/fxr/6.0.36/libhostfxr.so").is_file());
+        assert!(!g.join("dotnet6/old").exists(), "old copy replaced");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(g.join("dotnet6/dotnet"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert!(mode & 0o111 != 0, "executable bit kept");
+        }
+    }
+
+    #[test]
+    fn dotnet_rejects_traversal_and_keeps_old_copy() {
+        let t = tempfile::tempdir().unwrap();
+        let g = t.path().join("game");
+        fs::create_dir_all(g.join("dotnet6/keep")).unwrap();
+        let bad = tgz_of(&[("./ok", b"x", 0o644), ("../../evil", b"x", 0o644)]);
+        assert!(install_dotnet(&g, "dotnet6", &bad).is_err());
+        assert!(g.join("dotnet6/keep").is_dir());
+        assert!(!t.path().join("evil").exists());
+        assert!(install_dotnet(&g, "dotnet6", b"not gzip").is_err());
+    }
 
     fn zip_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buf = Cursor::new(Vec::new());
