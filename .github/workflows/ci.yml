@@ -72,14 +72,18 @@ jobs:
           esac
       - name: Self-update
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }} # shared runner IPs exhaust GitHub's anonymous API limit
         run: |
+          h() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
           app="$RUNNER_TEMP/app/${{ matrix.exe }}"
-          before=$(shasum -a 256 "$app" | cut -d' ' -f1)
+          before=$(h "$app")
           "$app" --self-update && code=0 || code=$?
           echo "exit code $code"
           test "$code" = 0
-          after=$(shasum -a 256 "$app" | cut -d' ' -f1)
-          want=$(shasum -a 256 "$RUNNER_TEMP/expected/${{ matrix.exe }}" | cut -d' ' -f1)
+          after=$(h "$app")
+          want=$(h "$RUNNER_TEMP/expected/${{ matrix.exe }}")
           echo "before $before"; echo "after  $after"; echo "want   $want"
           test "$after" = "$want"
+          test "$before" != "$after"
           ls -la "$RUNNER_TEMP/app"

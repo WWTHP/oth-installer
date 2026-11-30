@@ -61,10 +61,19 @@ fn agent() -> ureq::Agent {
 }
 
 fn api_json<T: for<'de> Deserialize<'de>>(path: &str) -> Result<Option<T>, String> {
-    let mut resp = agent()
+    let mut req = agent()
         .get(format!("https://api.github.com{path}"))
         .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    // Optional: a token lifts the anonymous limit (60/hour per IP). CI sets one; players don't need it.
+    if let Some(t) = ["GH_TOKEN", "GITHUB_TOKEN"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .find(|t| !t.trim().is_empty())
+    {
+        req = req.header("Authorization", format!("Bearer {}", t.trim()));
+    }
+    let mut resp = req
         .call()
         .map_err(|e| format!("Can't reach GitHub (offline?): {e}"))?;
     let status = resp.status().as_u16();

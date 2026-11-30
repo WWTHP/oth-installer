@@ -388,12 +388,13 @@ mod tests {
         );
 
         let opt = launch_option(&g, Build::LinuxNative).unwrap();
-        let d = g.display().to_string();
+        let d = sh_quote(&g.display().to_string());
+        let dn = sh_quote(&g.join(DOTNET_DIR).display().to_string());
         assert_eq!(
             opt,
             format!(
                 "LD_LIBRARY_PATH=\"{d}:$LD_LIBRARY_PATH\" LD_PRELOAD=\"MelonLoader.Bootstrap.so:$LD_PRELOAD\" \
-                 DOTNET_ROOT=\"{d}/{DOTNET_DIR}\" %command%"
+                 DOTNET_ROOT=\"{dn}\" %command%"
             )
         );
     }
