@@ -5,6 +5,7 @@ mod config;
 mod game;
 mod github;
 mod install;
+mod update;
 mod vdf;
 
 use std::path::PathBuf;
@@ -15,11 +16,19 @@ use github::RemoteMod;
 use install::LocalState;
 
 const MELON_VERSION: &str = "0.7.3";
-/// The game is the Windows x64 build everywhere (Proton/CrossOver included).
+/// MelonLoader for the Windows x64 build (also under Proton/CrossOver). Hash: GitHub's digest.
 const MELON_URL: &str =
     "https://github.com/LavaGang/MelonLoader/releases/download/v0.7.3/MelonLoader.x64.zip";
-/// Pinned: GitHub's digest for that asset.
 const MELON_SHA256: &str = "5b2b2f3d1cd42b59ec886c5bdc2663edae87a0097a4f4a8f58c0965a99dda416";
+/// MelonLoader for the native Linux build. Hash: GitHub's digest.
+const MELON_LINUX_URL: &str =
+    "https://github.com/LavaGang/MelonLoader/releases/download/v0.7.3/MelonLoader.Linux.x64.zip";
+const MELON_LINUX_SHA256: &str = "519f25639cde796a749ea0670daedfa251a45d0217608ac6e12c1bc6aa9e114f";
+/// .NET 6 runtime MelonLoader needs on native Linux (IL2CPP). Hash: SHA-256 of Microsoft's file,
+/// whose SHA-512 matched Microsoft's release metadata when pinned.
+const DOTNET_URL: &str =
+    "https://builds.dotnet.microsoft.com/dotnet/Runtime/6.0.36/dotnet-runtime-6.0.36-linux-x64.tar.gz";
+const DOTNET_SHA256: &str = "18f90612188f34d95af8c87557554a156e24dbf83d2878320e3a217e02f5453d";
 
 enum Job {
     Refresh,
@@ -31,14 +40,18 @@ enum Job {
 enum Done {
     Mods(Result<Vec<RemoteMod>, String>),
     Op(Result<String, String>),
+    UpdateCheck(Result<Option<update::Update>, String>),
+    SelfUpdated(Result<(), String>),
 }
 
 struct App {
     game: Option<PathBuf>,
+    build: game::Build,
     game_error: Option<String>,
     path_input: String,
     mods: Vec<RemoteMod>,
     mods_error: Option<String>,
+    self_update: Option<update::Update>,
     manifest: install::Manifest,
     melon: game::MelonStatus,
     busy: Option<String>,
@@ -56,10 +69,12 @@ impl App {
         let (tx, rx) = channel();
         let mut app = Self {
             game: None,
+            build: game::Build::Windows,
             game_error: None,
             path_input: String::new(),
             mods: Vec::new(),
             mods_error: None,
+            self_update: None,
             manifest: install::Manifest::default(),
             melon: game::MelonStatus::Missing,
             busy: None,
@@ -80,6 +95,8 @@ impl App {
             }
         }
         app.refresh();
+        // Quietly ignore a failed check: the mod list reports network problems already.
+        app.spawn(|| Done::UpdateCheck(update::check()));
         app
     }
 
@@ -89,7 +106,8 @@ impl App {
 
     fn set_game(&mut self, p: PathBuf) {
         match game::validate(&p) {
-            Ok(()) => {
+            Ok(build) => {
+                self.build = build;
                 config::save(&config::Config {
                     game_dir: Some(p.clone()),
                 });
@@ -105,7 +123,7 @@ impl App {
     fn reload_local(&mut self) {
         if let Some(g) = &self.game {
             self.manifest = install::load_manifest(g);
-            self.melon = game::melon_status(g);
+            self.melon = game::melon_status(g, self.build);
         }
     }
 
@@ -142,6 +160,7 @@ impl App {
             return;
         }
         let game = self.game.clone();
+        let build = self.build;
         if needs_game && game.is_none() {
             return;
         }
@@ -152,7 +171,7 @@ impl App {
             Job::Remove(name) => Done::Op(
                 install::uninstall(&game.unwrap(), &name).map(|()| format!("Removed {name}.")),
             ),
-            Job::InstallMelon => Done::Op(do_install_melon(&game.unwrap())),
+            Job::InstallMelon => Done::Op(do_install_melon(&game.unwrap(), build)),
         });
     }
 
@@ -165,8 +184,22 @@ impl App {
 
     fn poll(&mut self) {
         while let Ok(done) = self.rx.try_recv() {
-            self.busy = None;
+            if !matches!(done, Done::UpdateCheck(_)) {
+                self.busy = None;
+            }
             match done {
+                Done::UpdateCheck(r) => self.self_update = r.ok().flatten(),
+                Done::SelfUpdated(Ok(())) => match update::restart() {
+                    Ok(()) => std::process::exit(0),
+                    Err(e) => self.log(false, e),
+                },
+                Done::SelfUpdated(Err(e)) => {
+                    let page = self.self_update.as_ref().map(|u| u.page.clone());
+                    let hint = page
+                        .map(|p| format!(" Download it from {p}"))
+                        .unwrap_or_default();
+                    self.log(false, format!("Update failed: {e}.{hint}"));
+                }
                 Done::Mods(Ok(m)) => {
                     self.mods = m;
                     self.mods_error = None;
@@ -179,6 +212,34 @@ impl App {
                 }
             }
         }
+    }
+
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(u) = self.self_update.clone() else {
+            return;
+        };
+        egui::Frame::group(ui.style())
+            .fill(ui.visuals().extreme_bg_color)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "Installer {} is available (you have {}).",
+                        u.version,
+                        update::CURRENT
+                    ));
+                    let idle = self.busy.is_none();
+                    if ui
+                        .add_enabled(idle, egui::Button::new("Update and restart"))
+                        .clicked()
+                    {
+                        self.busy = Some(format!("Updating the installer to {}…", u.version));
+                        let u2 = u.clone();
+                        self.spawn(move || Done::SelfUpdated(update::apply(&u2)));
+                    }
+                    ui.hyperlink_to("What's new", &u.page);
+                });
+            });
+        ui.add_space(4.0);
     }
 
     fn state_of(&self, name: &str) -> LocalState {
@@ -230,7 +291,9 @@ impl App {
         let Some(game) = self.game.clone() else {
             return;
         };
+        let native = self.build == game::Build::LinuxNative;
         ui.heading("MelonLoader");
+        ui.weak(format!("Game: {}", self.build.label()));
         let idle = self.busy.is_none();
         ui.horizontal(|ui| {
             let (text, button) = match &self.melon {
@@ -248,20 +311,31 @@ impl App {
                 ui.visuals().warn_fg_color
             };
             ui.colored_label(color, text);
-            let label = format!("{button} MelonLoader {MELON_VERSION}");
-            if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
-                self.run(Job::InstallMelon, "Installing MelonLoader…");
+            let what = if native {
+                format!("MelonLoader {MELON_VERSION} + .NET 6")
+            } else {
+                format!("MelonLoader {MELON_VERSION}")
+            };
+            if ui
+                .add_enabled(idle, egui::Button::new(format!("{button} {what}")))
+                .clicked()
+            {
+                self.run(Job::InstallMelon, &format!("Installing {what}…"));
             }
         });
-        if game::runs_under_proton(&game) {
-            ui.label(
+        if let Some(opt) = game::launch_option(&game, self.build) {
+            let why = if native {
+                "Native Linux: in Steam, open the game's Properties → General → Launch Options and \
+                 enter (one line):"
+            } else {
                 "Proton (Linux / Steam Deck): in Steam, open the game's Properties → General → \
-                 Launch Options and enter",
-            );
+                 Launch Options and enter"
+            };
+            ui.label(why);
             ui.horizontal(|ui| {
-                ui.code(game::PROTON_LAUNCH_OPTION);
+                ui.add(egui::Label::new(egui::RichText::new(&opt).code()).wrap());
                 if ui.small_button("Copy").clicked() {
-                    ui.ctx().copy_text(game::PROTON_LAUNCH_OPTION.into());
+                    ui.ctx().copy_text(opt.clone());
                 }
             });
         }
@@ -400,12 +474,26 @@ fn do_install(game: &std::path::Path, m: &RemoteMod) -> Result<String, String> {
     Ok(format!("Installed {} {}.", m.name, m.version))
 }
 
-fn do_install_melon(game: &std::path::Path) -> Result<String, String> {
-    let bytes = github::download(MELON_URL)?;
-    github::verify(&bytes, Some(MELON_SHA256), "MelonLoader")?;
-    install::install_melonloader(game, &bytes)?;
+fn do_install_melon(game: &std::path::Path, build: game::Build) -> Result<String, String> {
+    match build {
+        game::Build::Windows => {
+            let bytes = github::download(MELON_URL)?;
+            github::verify(&bytes, Some(MELON_SHA256), "MelonLoader")?;
+            install::install_melonloader(game, &bytes)?;
+        }
+        game::Build::LinuxNative => {
+            // Download and check both before writing anything.
+            let ml = github::download(MELON_LINUX_URL)?;
+            github::verify(&ml, Some(MELON_LINUX_SHA256), "MelonLoader (Linux)")?;
+            let dotnet = github::download(DOTNET_URL)?;
+            github::verify(&dotnet, Some(DOTNET_SHA256), ".NET 6 runtime")?;
+            install::install_dotnet(game, game::DOTNET_DIR, &dotnet)?;
+            install::install_melonloader(game, &ml)?;
+        }
+    }
     Ok(format!(
-        "Installed MelonLoader {MELON_VERSION}. Start the game once to let it generate its files."
+        "Installed MelonLoader {MELON_VERSION}. Set the launch option shown, then start the game \
+         once to let it generate its files."
     ))
 }
 
@@ -437,6 +525,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    self.update_banner(ui);
                     self.game_section(ui);
                     if self.game.is_some() {
                         ui.separator();
@@ -450,6 +539,25 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    // Headless self-update, used by CI to test updating on each OS.
+    // Exit codes: 0 updated, 2 no update available, 1 failed.
+    if std::env::args().any(|a| a == "--self-update") {
+        let code = match update::check() {
+            Ok(Some(u)) => match update::apply(&u) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            },
+            Ok(None) => 2,
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
     let deck = game::is_steam_deck();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("WWTHP Mod Installer")

@@ -61,10 +61,19 @@ fn agent() -> ureq::Agent {
 }
 
 fn api_json<T: for<'de> Deserialize<'de>>(path: &str) -> Result<Option<T>, String> {
-    let mut resp = agent()
+    let mut req = agent()
         .get(format!("https://api.github.com{path}"))
         .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    // Optional: a token lifts the anonymous limit (60/hour per IP). CI sets one; players don't need it.
+    if let Some(t) = ["GH_TOKEN", "GITHUB_TOKEN"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .find(|t| !t.trim().is_empty())
+    {
+        req = req.header("Authorization", format!("Bearer {}", t.trim()));
+    }
+    let mut resp = req
         .call()
         .map_err(|e| format!("Can't reach GitHub (offline?): {e}"))?;
     let status = resp.status().as_u16();
@@ -107,6 +116,14 @@ fn rate_limited(reset: Option<&str>) -> String {
         ),
         _ => "GitHub's hourly limit for this network is used up. Try again later.".into(),
     }
+}
+
+/// The latest release of a repo in the org: (tag, page URL, assets). None when it has none.
+pub fn latest_release(repo: &str) -> Result<Option<(String, String, Vec<Asset>)>, String> {
+    Ok(
+        api_json::<Release>(&format!("/repos/{ORG}/{repo}/releases/latest"))?
+            .map(|r| (r.tag_name, r.html_url, r.assets)),
+    )
 }
 
 /// Every mod repo in the org with a published release.
@@ -331,5 +348,25 @@ mod live {
             .path()
             .join("MelonLoader/net6/MelonLoader.dll")
             .is_file());
+
+        // Native Linux: MelonLoader.Linux + private .NET 6, as the app installs them.
+        let native = tempfile::tempdir().unwrap();
+        let g = native.path();
+        std::fs::create_dir_all(g.join("over the hill_Data")).unwrap();
+        std::fs::write(g.join("GameAssembly.so"), b"").unwrap();
+        std::fs::write(g.join("over the hill.x86_64"), b"").unwrap();
+        let b = crate::game::validate(g).unwrap();
+        assert_eq!(b, crate::game::Build::LinuxNative);
+        let ml = download(crate::MELON_LINUX_URL).unwrap();
+        verify(&ml, Some(crate::MELON_LINUX_SHA256), "ml linux").unwrap();
+        let dn = download(crate::DOTNET_URL).unwrap();
+        verify(&dn, Some(crate::DOTNET_SHA256), "dotnet").unwrap();
+        crate::install::install_dotnet(g, crate::game::DOTNET_DIR, &dn).unwrap();
+        crate::install::install_melonloader(g, &ml).unwrap();
+        assert!(matches!(
+            crate::game::melon_status(g, b),
+            crate::game::MelonStatus::Installed(_)
+        ));
+        println!("{}", crate::game::launch_option(g, b).unwrap());
     }
 }
